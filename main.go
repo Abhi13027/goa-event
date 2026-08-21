@@ -53,11 +53,20 @@ func main() {
 	arrowAppSecret := os.Getenv("ARROW_APP_SECRET")
 
 	arrowClient := arrow.NewClient(arrowAppID, arrowAppSecret)
-	if err := arrowClient.AutoLogin(arrowUserID, arrowPassword, arrowTotpKey); err != nil {
+	ConfigureArrowClient(arrowClient)
+	if token, ok := GetArrowTokenFromFile(arrowUserID); ok {
+		arrowClient.SetToken(token)
+		fmt.Println("Using existing Arrow token for today.")
+	} else if err := ArrowAutoLogin(arrowClient, arrowUserID, arrowPassword, arrowTotpKey); err != nil {
 		fmt.Println("Arrow login failed:", err)
 		os.Exit(1)
+	} else {
+		fmt.Println("Arrow login successful.")
+		if err := SaveArrowTokenToFile(arrowUserID, arrowClient.GetToken()); err != nil {
+			fmt.Println("Arrow token save warning:", err)
+		}
 	}
-	fmt.Println("Arrow login successful.")
+	WarmupArrowConnection(arrowClient)
 
 	dhanClientId := os.Getenv("DHAN_CLIENT_ID")
 	dhanPin := os.Getenv("DHAN_PIN")
@@ -70,6 +79,9 @@ func main() {
 	var dhanToken string
 	if token, ok := GetDhanTokenFromFile(dhanClientId); ok {
 		fmt.Println("Using existing Dhan token from file.")
+		dhanToken = token
+	} else if token := os.Getenv("DHAN_TOKEN"); token != "" {
+		fmt.Println("Using Dhan token from env.")
 		dhanToken = token
 	} else {
 		token, expiry, err := GenerateDhanToken(dhanClientId, dhanPin, dhanTotpSecret)
@@ -85,12 +97,35 @@ func main() {
 		}
 	}
 
-	// Order params (same order on all 3 brokers for fair comparison). Override via env.
+	kotakAccessToken := os.Getenv("KOTAK_ACCESS_TOKEN")
+	kotakMobileNumber := os.Getenv("KOTAK_MOBILE_NUMBER")
+	kotakUCC := os.Getenv("KOTAK_UCC")
+	kotakMPIN := os.Getenv("KOTAK_MPIN")
+	kotakTotpSecret := os.Getenv("KOTAK_TOTP_SECRET")
+	if kotakAccessToken == "" || kotakMobileNumber == "" || kotakUCC == "" || kotakMPIN == "" || kotakTotpSecret == "" {
+		fmt.Println("Kotak credentials missing: set KOTAK_ACCESS_TOKEN, KOTAK_MOBILE_NUMBER, KOTAK_UCC, KOTAK_MPIN and KOTAK_TOTP_SECRET in .env")
+		os.Exit(1)
+	}
+	var kotakSession KotakSession
+	if session, ok := GetKotakSessionForToday(kotakUCC); ok {
+		fmt.Println("Using existing Kotak session for today.")
+		kotakSession = session
+	} else {
+		session, err := KotakAutoLogin(kotakAccessToken, kotakMobileNumber, kotakUCC, kotakMPIN, kotakTotpSecret)
+		if err != nil {
+			fmt.Println("Kotak login failed:", err)
+			os.Exit(1)
+		}
+		kotakSession = session
+		fmt.Println("Kotak login successful (session saved to kotak_" + kotakUCC + ".json).")
+	}
+
+	// Order params (same order on all brokers for fair comparison). Override via env.
 	symbol := getEnv("ORDER_SYMBOL", "IDEA")
 	exchange := getEnv("ORDER_EXCHANGE", "NSE")
 	transactionType := getEnv("ORDER_TRANSACTION_TYPE", "BUY")
 	orderTypeZerodha := getEnv("ORDER_ORDER_TYPE", "LIMIT") // Zerodha: "MARKET", "LIMIT", "SL", "SL-M"
-	price := getEnv("ORDER_PRICE", "9.70")                  // Limit price in Rs (e.g. 10)
+	price := getEnv("ORDER_PRICE", "13.00")                 // Limit price in Rs (e.g. 10)
 	product := getEnv("ORDER_PRODUCT", "MIS")
 	validity := getEnv("ORDER_VALIDITY", "DAY")
 	qtyStr := getEnv("ORDER_QUANTITY", "1")
@@ -150,7 +185,29 @@ func main() {
 		dhanOrderParams.Price = ""
 	}
 
-	// Place order on all 3 brokers concurrently and measure time
+	kotakTradingSymbol := getEnv("KOTAK_TRADING_SYMBOL", toKotakTradingSymbol(symbol))
+	kotakOrderParams := KotakOrderParams{
+		ExchangeSegment: toKotakExchangeSegment(exchange),
+		Product:         product,
+		OrderType:       toKotakOrderType(orderTypeZerodha),
+		TransactionType: toKotakTransactionType(transactionType),
+		TradingSymbol:   kotakTradingSymbol,
+		Validity:        validity,
+		Quantity:        qty,
+		Price:           price,
+		DisclosedQty:    "0",
+	}
+	if orderTypeZerodha == "MARKET" {
+		kotakOrderParams.Price = "0"
+	}
+
+	arrowOrderPayload, err := json.Marshal(arrowOrder)
+	if err != nil {
+		fmt.Println("Arrow order marshal failed:", err)
+		os.Exit(1)
+	}
+
+	// Place order on all brokers concurrently and measure time
 	var (
 		zerodhaOrderID string
 		zerodhaErr     error
@@ -161,10 +218,13 @@ func main() {
 		dhanOrderID    string
 		dhanErr        error
 		dhanElapsed    time.Duration
+		kotakOrderID   string
+		kotakErr       error
+		kotakElapsed   time.Duration
 		wg             sync.WaitGroup
 	)
 
-	wg.Add(3)
+	wg.Add(4)
 
 	go func() {
 		defer wg.Done()
@@ -180,22 +240,34 @@ func main() {
 	go func() {
 		defer wg.Done()
 		start := time.Now()
-		resp, err := arrowClient.PlaceOrder("/regular", arrowOrder)
+		resp, err := PlaceArrowOrderPayload(arrowClient, "/regular", arrowOrderPayload)
 		arrowElapsed = time.Since(start)
 		if err != nil {
 			arrowErr = err
 			return
 		}
-		if resp != nil && resp.Data.OrderNo != "" {
-			arrowOrderNo = resp.Data.OrderNo
-		}
+		arrowOrderNo = resp
 	}()
 
 	go func() {
 		defer wg.Done()
 		start := time.Now()
 		dhanOrderID, dhanErr = PlaceDhanOrder(dhanToken, dhanOrderParams)
+		if dhanErr != nil && isDhanInvalidToken(dhanErr) {
+			if newToken, err := RefreshDhanToken(dhanClientId, dhanPin, dhanTotpSecret); err == nil {
+				dhanToken = newToken
+				fmt.Println("Dhan token refreshed, retrying order.")
+				dhanOrderID, dhanErr = PlaceDhanOrder(dhanToken, dhanOrderParams)
+			}
+		}
 		dhanElapsed = time.Since(start)
+	}()
+
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		kotakOrderID, kotakErr = PlaceKotakOrder(kotakSession, kotakOrderParams)
+		kotakElapsed = time.Since(start)
 	}()
 
 	wg.Wait()
@@ -219,8 +291,14 @@ func main() {
 	} else {
 		fmt.Println("  Order ID:", dhanOrderID)
 	}
+	fmt.Println("Kotak:", kotakElapsed)
+	if kotakErr != nil {
+		fmt.Println("  Error:", kotakErr)
+	} else {
+		fmt.Println("  Order ID:", kotakOrderID)
+	}
 	fmt.Println("----------------------------------------")
-	// Rank by response time (1=fastest, 2=2nd, 3=3rd)
+	// Rank by response time (1=fastest, 2=2nd, ...)
 	type brokerTime struct {
 		name string
 		d    time.Duration
@@ -229,14 +307,25 @@ func main() {
 		{"Zerodha", zerodhaElapsed},
 		{"Arrow", arrowElapsed},
 		{"Dhan", dhanElapsed},
+		{"Kotak", kotakElapsed},
 	}
 	sort.Slice(byTime, func(i, j int) bool { return byTime[i].d < byTime[j].d })
 	fmt.Println("Verdict (by response time):")
-	fmt.Println("  1. Fastest:", byTime[0].name)
-	fmt.Println("  2. 2nd fastest:", byTime[1].name)
-	fmt.Println("  3. 3rd fastest:", byTime[2].name)
+	for i, b := range byTime {
+		label := fmt.Sprintf("%d.", i+1)
+		switch i {
+		case 0:
+			fmt.Println(" ", label, "Fastest:", b.name)
+		case 1:
+			fmt.Println(" ", label, "2nd fastest:", b.name)
+		case 2:
+			fmt.Println(" ", label, "3rd fastest:", b.name)
+		default:
+			fmt.Printf("  %s %dth fastest: %s\n", label, i+1, b.name)
+		}
+	}
 
-	// Fetch and print exchange order IDs for all 3 brokers
+	// Fetch and print exchange order IDs for all brokers
 	fmt.Println("----------------------------------------")
 	fmt.Println("Exchange Order IDs:")
 	var zerodhaExOrderID, arrowExOrderID, dhanExOrderID string
@@ -261,14 +350,14 @@ func main() {
 		}
 	}
 	if arrowErr == nil && arrowOrderNo != "" {
-		arrowOrderResp, err := arrowClient.GetOrder(arrowOrderNo)
+		var err error
+		arrowExOrderID, err = GetArrowOrderExchangeID(arrowClient, arrowOrderNo)
 		if err != nil {
 			fmt.Println("  Arrow exchange order ID:", "(fetch failed:", err, ")")
-		} else if arrowOrderResp != nil && len(arrowOrderResp.Data) > 0 {
-			arrowExOrderID = arrowOrderResp.Data[0].ExchangeOrderID
+		} else if arrowExOrderID != "" {
 			fmt.Println("  Arrow exchange order ID:", arrowExOrderID)
 		} else {
-			fmt.Println("  Arrow exchange order ID:", "(no data)")
+			fmt.Println("  Arrow exchange order ID:", "(pending)")
 		}
 	}
 	if dhanErr == nil && dhanOrderID != "" {
@@ -282,14 +371,36 @@ func main() {
 				fmt.Println("  Dhan exchange order ID:", "(fetch failed:", err, ")")
 				break
 			}
-			if dhanExOrderID != "" && dhanExOrderID != "0" {
+			if dhanExOrderID != "" && isValidExchangeOrderID(dhanExOrderID) {
 				fmt.Println("  Dhan exchange order ID:", dhanExOrderID)
 				break
 			}
 		}
-		if dhanExOrderID == "" || dhanExOrderID == "0" {
+		if dhanExOrderID == "" || !isValidExchangeOrderID(dhanExOrderID) {
 			fmt.Println("  Dhan exchange order ID:", "(pending)")
 			dhanExOrderID = "" // exclude from verdict comparison
+		}
+	}
+	var kotakExOrderID string
+	if kotakErr == nil && kotakOrderID != "" {
+		for attempt := 0; attempt < 10; attempt++ {
+			if attempt > 0 {
+				time.Sleep(500 * time.Millisecond)
+			}
+			var err error
+			kotakExOrderID, err = GetKotakOrderExchangeID(kotakSession, kotakOrderID)
+			if err != nil {
+				fmt.Println("  Kotak exchange order ID:", "(fetch failed:", err, ")")
+				break
+			}
+			if kotakExOrderID != "" && isValidExchangeOrderID(kotakExOrderID) {
+				fmt.Println("  Kotak exchange order ID:", kotakExOrderID)
+				break
+			}
+		}
+		if kotakExOrderID == "" || !isValidExchangeOrderID(kotakExOrderID) {
+			fmt.Println("  Kotak exchange order ID:", "(pending)")
+			kotakExOrderID = ""
 		}
 	}
 	type brokerExID struct {
@@ -304,8 +415,9 @@ func main() {
 		{"Zerodha", zerodhaExOrderID},
 		{"Arrow", arrowExOrderID},
 		{"Dhan", dhanExOrderID},
+		{"Kotak", kotakExOrderID},
 	} {
-		if b.s == "" || b.s == "0" {
+		if b.s == "" || !isValidExchangeOrderID(b.s) {
 			continue
 		}
 		n, err := strconv.ParseInt(b.s, 10, 64)
@@ -328,6 +440,8 @@ func main() {
 				label = "2nd fastest"
 			case 3:
 				label = "3rd fastest"
+			case 4:
+				label = "4th fastest"
 			default:
 				label = fmt.Sprintf("%dth fastest", rank)
 			}
@@ -345,11 +459,8 @@ func main() {
 	}
 	fmt.Println("----------------------------------------")
 
-	fileName := arrowUserID + ".json"
-	file, err := os.Create(fileName)
-	if err == nil {
-		defer file.Close()
-		json.NewEncoder(file).Encode(map[string]string{"token": arrowClient.GetToken()})
+	if err := SaveArrowTokenToFile(arrowUserID, arrowClient.GetToken()); err != nil {
+		fmt.Println("Arrow token save warning:", err)
 	}
 }
 
@@ -358,6 +469,15 @@ func getEnv(key, defaultVal string) string {
 		return v
 	}
 	return defaultVal
+}
+
+func isValidExchangeOrderID(id string) bool {
+	switch strings.TrimSpace(strings.ToUpper(id)) {
+	case "", "0", "NA", "--", "N/A":
+		return false
+	default:
+		return true
+	}
 }
 
 // toArrowSymbol converts symbol to Arrow format with -EQ suffix for equity (e.g. IDEA -> IDEA-EQ).

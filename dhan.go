@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pquerna/otp/totp"
@@ -139,6 +140,27 @@ func GenerateDhanToken(dhanClientId, pin, totpSecret string) (token, expiryTime 
 		return "", "", fmt.Errorf("dhan: no accessToken in response (HTTP %d): %s", resp.StatusCode, string(body))
 	}
 	return auth.AccessToken, auth.ExpiryTime, nil
+}
+
+// RefreshDhanToken deletes any cached token and generates a fresh one.
+func RefreshDhanToken(dhanClientId, pin, totpSecret string) (token string, err error) {
+	_ = os.Remove(dhanTokenFilePrefix + dhanClientId + ".json")
+	token, expiry, err := GenerateDhanToken(dhanClientId, pin, totpSecret)
+	if err != nil {
+		return "", err
+	}
+	if err := SaveDhanTokenToFile(dhanClientId, token, expiry); err != nil {
+		return token, fmt.Errorf("dhan: save refreshed token: %w", err)
+	}
+	return token, nil
+}
+
+func isDhanInvalidToken(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Invalid Token") || strings.Contains(msg, "DH-906")
 }
 
 // DhanOrderParams holds parameters for placing an order (aligned with Zerodha/Arrow for same order).

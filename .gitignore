@@ -1,3 +1,6 @@
 *.json
 go.sum
 .env
+goa
+goa-linux
+dist/
